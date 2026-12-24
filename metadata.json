@@ -1,0 +1,6 @@
+{
+  "name": "CarePulse Analytics",
+  "description": "End-to-end Healthcare NLP & Patient Sentiment Analytics system featuring an n8n workflow blueprint, ETL/NLP pipeline runner, interactive BI dashboard, PostgreSQL schema, Python NLP scripts, and automated reporting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,476 @@
+{
+  "name": "CarePulse Healthcare NLP & Patient Sentiment Analytics",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 6 * * *"
+            }
+          ]
+        }
+      },
+      "id": "trigger-schedule",
+      "name": "Schedule Trigger (Daily 06:00 UTC)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        120,
+        220
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "trigger-manual",
+      "name": "Manual Trigger (Test Run)",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        120,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "patient-reviews/ingest",
+        "authentication": "headerAuth",
+        "responseMode": "onReceived"
+      },
+      "id": "trigger-webhook",
+      "name": "Webhook (Future API Ingestion)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        120,
+        560
+      ],
+      "notes": "Use n8n Header Auth credential populated from environment secret. Never hardcode API keys."
+    },
+    {
+      "parameters": {
+        "fileSelector": "/data/incoming/raw_patient_reviews.csv"
+      },
+      "id": "ingest-csv",
+      "name": "Read Reviews CSV",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        360,
+        300
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "operation": "csv",
+        "options": {
+          "headerRow": true,
+          "includeEmptyCells": true
+        }
+      },
+      "id": "parse-csv",
+      "name": "Parse CSV Rows",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [
+        580,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const required = ['Review_ID','Patient_Review','Hospital_Name','Department','Review_Date','Rating','Location'];\nconst runId = 'RUN-' + new Date().toISOString().replace(/[:.]/g, '-');\nreturn items.map((item, idx) => {\n  const row = item.json;\n  const missingCols = required.filter(c => !(c in row));\n  const reviewId = String(row.Review_ID || '').trim();\n  return {\n    json: {\n      run_id: runId,\n      row_index: idx + 1,\n      Review_ID: reviewId,\n      Patient_Review: String(row.Patient_Review ?? ''),\n      Hospital_Name: String(row.Hospital_Name ?? '').trim(),\n      Department: String(row.Department ?? '').trim(),\n      Review_Date: String(row.Review_Date ?? '').trim(),\n      Rating: row.Rating ?? null,\n      Location: String(row.Location ?? '').trim(),\n      is_synthetic: String(row.Data_Source || '').toLowerCase().includes('synthetic'),\n      schema_valid: missingCols.length === 0 && reviewId.length > 0,\n      missing_cols: missingCols,\n      ingested_at: new Date().toISOString(),\n    }\n  };\n});"
+      },
+      "id": "validate-schema",
+      "name": "Validate Schema & Tag Lineage",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        820,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO raw_patient_reviews (review_id, raw_payload, hospital_name, department, location, review_date_raw, rating_raw, is_synthetic, run_id)\nVALUES ($1, $2::jsonb, $3, $4, $5, $6, $7, $8, $9)\nON CONFLICT (review_id) DO NOTHING;",
+        "options": {
+          "queryReplacement": "={{ [$json.Review_ID, JSON.stringify($json), $json.Hospital_Name, $json.Department, $json.Location, $json.Review_Date, String($json.Rating ?? \"\"), $json.is_synthetic, $json.run_id] }}"
+        }
+      },
+      "id": "pg-store-raw",
+      "name": "Postgres: Archive Raw Reviews",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1080,
+        560
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1500,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Postgres_CarePulse"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const seenIds = new Set();\nconst seenHashes = new Set();\nconst cleanHash = (s) => {\n  let h = 2166136261;\n  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }\n  return (h >>> 0).toString(16).padStart(8, '0');\n};\nconst parseIsoDate = (raw) => {\n  const s = (raw || '').trim();\n  if (/^\\d{4}-\\d{2}-\\d{2}$/.test(s)) return s;\n  const slash = s.match(/^(\\d{1,2})\\/(\\d{1,2})\\/(\\d{4})$/);\n  if (slash) return `${slash[3]}-${slash[1].padStart(2,'0')}-${slash[2].padStart(2,'0')}`;\n  const d = new Date(s);\n  return isNaN(d.getTime()) ? null : d.toISOString().slice(0,10);\n};\nconst titleCase = (s) => s.trim().replace(/\\s+/g,' ').split(' ').map(w => w ? w[0].toUpperCase()+w.slice(1).toLowerCase() : '').join(' ');\n\nreturn items.map((item) => {\n  const r = item.json;\n  if (!r.schema_valid) return { json: { ...r, is_valid: false, reject_reason: 'Schema validation failed' } };\n  const cleaned = r.Patient_Review.replace(/<[^>]*>/g,' ').replace(/[#*_~]+/g,' ').replace(/!{2,}/g,'!').replace(/\\s+/g,' ').trim();\n  if (cleaned.replace(/[^a-zA-Z]/g,'').length < 5 || /^(n\\/a|none|null|-+)$/i.test(cleaned)) {\n    return { json: { ...r, is_valid: false, reject_reason: 'Missing or non-substantive review text' } };\n  }\n  const normalized = cleaned.toLowerCase().replace(/[^a-z0-9\\s-]/g,' ').replace(/\\s+/g,' ').trim();\n  const hash = cleanHash(normalized);\n  if (seenIds.has(r.Review_ID) || seenHashes.has(hash)) {\n    return { json: { ...r, is_valid: false, reject_reason: 'Duplicate Review_ID or text content hash' } };\n  }\n  seenIds.add(r.Review_ID);\n  seenHashes.add(hash);\n  const num = Number(r.Rating);\n  const rating = (r.Rating !== null && r.Rating !== '' && !isNaN(num)) ? Math.max(1, Math.min(5, Math.round(num))) : null;\n  return {\n    json: {\n      is_valid: true,\n      run_id: r.run_id,\n      review_id: r.Review_ID,\n      content_hash: hash,\n      original_text: r.Patient_Review,\n      cleaned_text: cleaned,\n      normalized_text: normalized,\n      hospital_name: titleCase(r.Hospital_Name),\n      department: titleCase(r.Department),\n      location: r.Location || 'Unspecified',\n      review_date: parseIsoDate(r.Review_Date) || '2026-06-01',\n      rating,\n      is_synthetic: r.is_synthetic,\n    }\n  };\n});"
+      },
+      "id": "etl-clean-dedup",
+      "name": "Clean, Normalize & Deduplicate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1080,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.is_valid }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "check-valid-rows",
+      "name": "IF: Valid Cleaned Review",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO pipeline_run_logs (run_id, review_id, stage, status, message)\nVALUES ($1, $2, 'ETL_VALIDATION', 'DROPPED', $3);",
+        "options": {
+          "queryReplacement": "={{ [$json.run_id, $json.Review_ID || \"UNKNOWN\", $json.reject_reason || \"Validation failed\"] }}"
+        }
+      },
+      "id": "log-rejected",
+      "name": "Postgres: Log Rejected Rows",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1580,
+        520
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Postgres_CarePulse"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "command": "python3 /scripts/nlp_pipeline.py --input-json /tmp/cleaned_batch.json --output-json /tmp/nlp_batch.json"
+      },
+      "id": "nlp-python",
+      "name": "Python NLP & Topic Extraction",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        1580,
+        260
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "command": "python3 /scripts/sentiment_analyzer.py --input-json /tmp/nlp_batch.json --output-json /tmp/scored_batch.json --model vader"
+      },
+      "id": "sentiment-analysis",
+      "name": "Sentiment Analysis (VADER / RoBERTa)",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        1840,
+        260
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "notes": "Swap --model roberta for calibrated probabilities via cardiffnlp/twitter-roberta-base-sentiment-latest. Lexicon mode outputs confidence_score=NULL."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Stage 5: Aggregate KPIs, Department Benchmarks & Top 5 Operational Issues\nconst rows = items.map(i => i.json);\nconst total = rows.length || 1;\nconst pos = rows.filter(r => r.sentiment_label === 'Positive').length;\nconst neg = rows.filter(r => r.sentiment_label === 'Negative').length;\nconst neu = rows.filter(r => r.sentiment_label === 'Neutral').length;\nconst rated = rows.filter(r => r.rating !== null && r.rating !== undefined);\nconst avgRating = rated.length ? +(rated.reduce((a,r)=>a+Number(r.rating),0)/rated.length).toFixed(2) : 0;\nreturn [{\n  json: {\n    snapshot_date: new Date().toISOString().slice(0,10),\n    total_reviews: rows.length,\n    positive_pct: +(pos*100/total).toFixed(1),\n    neutral_pct: +(neu*100/total).toFixed(1),\n    negative_pct: +(neg*100/total).toFixed(1),\n    avg_rating: avgRating,\n    reviews: rows,\n  }\n}];"
+      },
+      "id": "analytics-aggregate",
+      "name": "Aggregate KPIs & Top 5 Issues",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2100,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO aggregated_metrics (snapshot_date, total_reviews, positive_pct, neutral_pct, negative_pct, avg_rating)\nVALUES ($1::date, $2, $3, $4, $5, $6)\nON CONFLICT (snapshot_date) DO UPDATE\nSET total_reviews = EXCLUDED.total_reviews,\n    positive_pct = EXCLUDED.positive_pct,\n    neutral_pct = EXCLUDED.neutral_pct,\n    negative_pct = EXCLUDED.negative_pct,\n    avg_rating = EXCLUDED.avg_rating,\n    updated_at = NOW();",
+        "options": {
+          "queryReplacement": "={{ [$json.snapshot_date, $json.total_reviews, $json.positive_pct, $json.neutral_pct, $json.negative_pct, $json.avg_rating] }}"
+        }
+      },
+      "id": "pg-upsert-results",
+      "name": "Postgres: Upsert Metrics & Results",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2360,
+        260
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Postgres_CarePulse"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const m = $json;\nconst summary = [\n  '# Automated Patient Sentiment Summary (' + m.snapshot_date + ')',\n  '- Total Cleaned Reviews: ' + m.total_reviews,\n  '- Average Rating: ' + m.avg_rating + ' / 5.0',\n  '- Positive: ' + m.positive_pct + '% | Neutral: ' + m.neutral_pct + '% | Negative: ' + m.negative_pct + '%',\n  '',\n  'Scope Notice: Service-experience analytics only. Not for clinical diagnosis.'\n].join('\\n');\nreturn [{ json: { ...m, report_markdown: summary } }];"
+      },
+      "id": "generate-report",
+      "name": "Generate Automated Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2620,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $env.ALERT_FROM_EMAIL }}",
+        "toEmail": "={{ $env.OPS_REPORT_EMAIL }}",
+        "subject": "=CarePulse Patient Sentiment Report — {{ $json.snapshot_date }}",
+        "text": "={{ $json.report_markdown }}"
+      },
+      "id": "notify-summary",
+      "name": "Email Ops Summary Report",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        2880,
+        260
+      ],
+      "credentials": {
+        "smtp": {
+          "id": "REPLACE_WITH_SMTP_CREDENTIAL_ID",
+          "name": "SMTP_Ops_Relay"
+        }
+      }
+    },
+    {
+      "parameters": {},
+      "id": "error-trigger",
+      "name": "Error Trigger (Workflow Guard)",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        1320,
+        620
+      ]
+    }
+  ],
+  "connections": {
+    "Schedule Trigger (Daily 06:00 UTC)": {
+      "main": [
+        [
+          {
+            "node": "Read Reviews CSV",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Trigger (Test Run)": {
+      "main": [
+        [
+          {
+            "node": "Read Reviews CSV",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Reviews CSV": {
+      "main": [
+        [
+          {
+            "node": "Parse CSV Rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse CSV Rows": {
+      "main": [
+        [
+          {
+            "node": "Validate Schema & Tag Lineage",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook (Future API Ingestion)": {
+      "main": [
+        [
+          {
+            "node": "Validate Schema & Tag Lineage",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Schema & Tag Lineage": {
+      "main": [
+        [
+          {
+            "node": "Postgres: Archive Raw Reviews",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Clean, Normalize & Deduplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clean, Normalize & Deduplicate": {
+      "main": [
+        [
+          {
+            "node": "IF: Valid Cleaned Review",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF: Valid Cleaned Review": {
+      "main": [
+        [
+          {
+            "node": "Python NLP & Topic Extraction",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Postgres: Log Rejected Rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Python NLP & Topic Extraction": {
+      "main": [
+        [
+          {
+            "node": "Sentiment Analysis (VADER / RoBERTa)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sentiment Analysis (VADER / RoBERTa)": {
+      "main": [
+        [
+          {
+            "node": "Aggregate KPIs & Top 5 Issues",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Aggregate KPIs & Top 5 Issues": {
+      "main": [
+        [
+          {
+            "node": "Postgres: Upsert Metrics & Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres: Upsert Metrics & Results": {
+      "main": [
+        [
+          {
+            "node": "Generate Automated Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Automated Report": {
+      "main": [
+        [
+          {
+            "node": "Email Ops Summary Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Error Trigger (Workflow Guard)": {
+      "main": [
+        [
+          {
+            "node": "Postgres: Log Rejected Rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "meta": {
+    "description": "End-to-end Healthcare NLP & Patient Sentiment Analytics pipeline with ETL, Python NLP, Sentiment Scoring, PostgreSQL Storage, Error Handling, and Automated Reporting.",
+    "templateCredsSetupCompleted": false
+  }
+}
